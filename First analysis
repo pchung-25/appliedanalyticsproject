@@ -1,0 +1,31 @@
+
+player = read.csv("rosterweekly.csv")
+injuries = read.csv("playerinjuries (1).csv")
+
+player_clean = na.omit(player)
+injuries_clean = na.omit(injuries)
+
+player_active <- subset(
+  player_clean,
+  status_description_abbr == "A01")
+
+player_active$birth_year <-  as.numeric(
+  format(as.Date(player_active$birth_date), "%Y"))
+
+player_active$age <- player_active$season - player_active$birth_year
+
+hist(player_active$age)
+
+hist(player_active$height)
+
+hist(player_active$weight)
+
+barplot(table(player_active$position),xlab = "Position",ylab = "Frequency",
+        main = "Distribution of Player Positions")
+
+hist(player_active$years_exp)
+
+barplot(table(player_active$week),
+        main = "Number of Active Player Records by Week",
+        xlab = "Week",
+        ylab = "Frequency")
