@@ -1,0 +1,302 @@
+---
+title: "What Puts NFL Players on Injured Reserve?"
+subtitle: "Applied Analytics Club portfolio project"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+library(DBI)
+library(RSQLite)
+library(ggplot2)
+library(pROC)
+
+# Run build_database.R first. It creates nfl_injuries.db from the nflverse CSVs.
+con <- dbConnect(SQLite(), "nfl_injuries.db")
+dir.create("figures", showWarnings = FALSE)
+
+blue   <- "#257de0"
+orange <- "#f47230"
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(panel.grid.major.x = element_blank(),
+          panel.grid.minor   = element_blank(),
+          panel.grid.major.y = element_line(colour = "#e7e7e7"),
+          axis.text  = element_text(colour = "#666666"),
+          axis.title = element_text(colour = "#666666"),
+          plot.title = element_text(colour = "#191919", face = "bold"),
+          plot.subtitle = element_text(colour = "#666666"))
+)
+
+# Rate with a 95% confidence interval (normal approximation) for each group
+rate_table <- function(df, group, outcome) {
+  out <- NULL
+  for (g in levels(factor(df[[group]]))) {
+    y <- df[[outcome]][df[[group]] == g]
+    p <- mean(y)
+    se <- sqrt(p * (1 - p) / length(y))
+    out <- rbind(out, data.frame(group = g, n = length(y), rate = p,
+                                 lo = max(0, p - 1.96 * se), hi = p + 1.96 * se))
+  }
+  out$group <- factor(out$group, levels = levels(factor(df[[group]])))
+  out
+}
+```
+
+## 1. Question
+
+**Main question:** What factors are associated with an NFL player being placed on injured reserve (IR) in a season? We look at age, years of experience, height, weight, position, and how many weeks he was on the active roster the season before.
+
+**Closing question:** Once a player goes on IR, how does it affect his chance of still being in the league two seasons later, and does that depend on age?
+
+## 2. Data
+
+All data comes from [nflverse](https://github.com/nflverse/nflverse-data/releases), loaded into a SQLite database by `build_database.R` and cleaned by `sql/clean.sql`.
+
+| Table | Source | Key |
+|---|---|---|
+| `raw_injuries` | Weekly official injury reports, 2012-2024 | `gsis_id` + season + week |
+| `raw_rosters` | Weekly team rosters with status (active, reserve, ...), 2012-2024 | `gsis_id` + season + week |
+| `raw_players` | Player crosswalk with birth date, height, weight | `gsis_id` |
+
+```{r tables}
+for (t in c("raw_injuries", "raw_rosters", "raw_players", "injury_clean",
+            "roster_clean", "player_season", "ir_placement", "ir_analysis", "career_outcome")) {
+  n <- dbGetQuery(con, paste("SELECT COUNT(*) AS n FROM", t))$n
+  cat(sprintf("%-15s %8s rows\n", t, format(n, big.mark = ",")))
+}
+```
+
+## 3. Cleaning decisions
+
+These are the judgment calls made in `sql/clean.sql`.
+
+1. **Position codes changed over time.** 2012 rosters use codes like ILB, OLB, FS, and SS, while 2016 and later use LB, DB, OL, and DL. All codes were mapped to eight groups (QB, RB, WR, TE, OL, DL, LB, DB). Kickers, punters, and long snappers were dropped.
+2. **Injury labels were free text.** About 200 labels ("right Shoulder", "Knee, Hamstring", "Coach's Decision") were mapped to 12 body regions plus a "Non-injury" flag for illness, rest, personal reasons, and COVID.
+3. **Bad or missing player measurements.** Weights of 0 lb were set to missing, and missing birth dates, heights, and weights were filled from the player crosswalk.
+4. **What counts as an IR placement.** The roster "RES" status covers several reserve lists, not just injury. A placement counts only if the player was active earlier that season and appeared on the injury report with a real injury within 3 weeks before the move. The COVID-19 reserve code (R59) is excluded.
+5. **Seasons used: 2018-2024.** Before 2017 the weekly rosters behave like a season snapshot (a player's status almost never changes week to week), so mid-season IR moves can't be seen. 2017 is used only as the "previous season."
+6. **Roster weeks are measured the season before.** Counting weeks on the roster in the *same* season would be circular, because going on IR removes a player from the active roster. We use active weeks in the previous season instead.
+
+```{r injury-mapping}
+dbGetQuery(con, "
+  SELECT body_region, COUNT(DISTINCT raw_label) AS raw_labels, COUNT(*) AS report_rows
+  FROM injury_clean
+  WHERE body_region IS NOT NULL
+  GROUP BY body_region
+  ORDER BY report_rows DESC")
+```
+
+## 4. Analysis data
+
+One row per player per season he was on an active roster.
+
+```{r load}
+d <- dbGetQuery(con, "SELECT * FROM ir_analysis WHERE age IS NOT NULL AND height_in IS NOT NULL")
+d$pos_group <- relevel(factor(d$pos_group), ref = "QB")
+cat(sprintf("%s player-seasons, %s IR placements (%.1f%% per season)\n",
+            format(nrow(d), big.mark = ","), format(sum(d$placed_ir), big.mark = ","),
+            100 * mean(d$placed_ir)))
+```
+
+## 5. Exploring each factor
+
+### Years of experience
+
+```{r experience}
+d$exp_grp <- factor(ifelse(d$years_exp >= 10, "10+", as.character(d$years_exp)),
+                    levels = c(as.character(0:9), "10+"))
+exp_rates <- rate_table(d, "exp_grp", "placed_ir")
+exp_rates
+
+p_exp <- ggplot(exp_rates, aes(group, rate)) +
+  geom_col(fill = blue, width = 0.7) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.2, colour = "#666666") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "IR rate rises with experience",
+       subtitle = "Share of player-seasons with an IR placement, 2018-2024 (95% CI)",
+       x = "Years of NFL experience", y = NULL)
+p_exp
+ggsave("figures/ir_by_experience.png", p_exp, width = 8, height = 4.5, dpi = 200, bg = "white")
+```
+
+### Age
+
+Age and experience move almost together (correlation `r round(cor(d$age, d$years_exp), 2)`), so they tell the same story and can't both go in one model.
+
+```{r age}
+d$age_grp <- cut(d$age, c(0, 23, 26, 29, 32, 50), right = FALSE,
+                 labels = c("Under 23", "23-25", "26-28", "29-31", "32+"))
+age_rates <- rate_table(d, "age_grp", "placed_ir")
+age_rates
+
+p_age <- ggplot(age_rates, aes(group, rate)) +
+  geom_col(fill = blue, width = 0.6) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.2, colour = "#666666") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "IR rate by age", subtitle = "2018-2024 (95% CI)", x = "Age at start of season", y = NULL)
+p_age
+ggsave("figures/ir_by_age.png", p_age, width = 8, height = 4.5, dpi = 200, bg = "white")
+```
+
+### Position
+
+```{r position}
+pos_rates <- rate_table(d, "pos_group", "placed_ir")
+pos_rates <- pos_rates[order(pos_rates$rate), ]
+pos_rates$group <- factor(pos_rates$group, levels = pos_rates$group)
+pos_rates
+
+p_pos <- ggplot(pos_rates, aes(group, rate)) +
+  geom_col(fill = blue, width = 0.7) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.2, colour = "#666666") +
+  geom_text(aes(y = hi, label = scales::percent(rate, accuracy = 1)), hjust = -0.2,
+            colour = "#191919", size = 3.8) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Quarterbacks rarely land on IR",
+       subtitle = "Share of player-seasons with an IR placement, 2018-2024 (95% CI)",
+       x = NULL, y = NULL) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "#e7e7e7"),
+        plot.title.position = "plot")
+p_pos
+ggsave("figures/ir_by_position.png", p_pos, width = 8, height = 4.5, dpi = 200, bg = "white")
+```
+
+### Weeks on the active roster the season before
+
+```{r prior-weeks}
+d$prior_grp <- cut(d$prior_active_weeks, c(-1, 0, 8, 14, 18),
+                   labels = c("0 (new to league)", "1-8", "9-14", "15+"))
+prior_rates <- rate_table(d, "prior_grp", "placed_ir")
+prior_rates
+
+p_prior <- ggplot(prior_rates, aes(group, rate)) +
+  geom_col(fill = blue, width = 0.6) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.2, colour = "#666666") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "More playing time last season, more IR this season",
+       subtitle = "2018-2024 (95% CI)", x = "Weeks on the active roster the previous season", y = NULL)
+p_prior
+ggsave("figures/ir_by_prior_weeks.png", p_prior, width = 8, height = 4.5, dpi = 200, bg = "white")
+```
+
+### Height and weight
+
+Height and weight are mostly a proxy for position (linemen are big), so the raw comparison is misleading. The model below compares players *within* a position.
+
+```{r size}
+aggregate(cbind(height_in, weight_lb, placed_ir) ~ pos_group, d, function(x) round(mean(x), 3))
+```
+
+## 6. Model: logistic regression
+
+All factors at once. Experience is used instead of age because the two are almost the same variable. Units are scaled so each odds ratio is easy to read.
+
+```{r model}
+d$weight_10lb <- d$weight_lb / 10
+d$prior_4wks  <- d$prior_active_weeks / 4
+
+m <- glm(placed_ir ~ years_exp + height_in + weight_10lb + prior_4wks + pos_group,
+         data = d, family = binomial)
+summary(m)
+
+or <- data.frame(term = names(coef(m)), or = exp(coef(m)), exp(confint.default(m)))
+names(or)[3:4] <- c("lo", "hi")
+or <- or[or$term != "(Intercept)", ]
+labels <- c(years_exp = "+1 year of experience", height_in = "+1 inch of height",
+            weight_10lb = "+10 lb of weight", prior_4wks = "+4 active weeks last season",
+            pos_groupDB = "DB vs QB", pos_groupDL = "DL vs QB", pos_groupLB = "LB vs QB",
+            pos_groupOL = "OL vs QB", pos_groupRB = "RB vs QB", pos_groupTE = "TE vs QB",
+            pos_groupWR = "WR vs QB")
+or$label <- factor(labels[or$term], levels = rev(labels))
+round(or[, c("or", "lo", "hi")], 3)
+
+p_or <- ggplot(or, aes(or, label)) +
+  geom_vline(xintercept = 1, colour = "#c2c2c2") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.25, colour = "#666666") +
+  geom_point(colour = blue, size = 3) +
+  scale_x_log10() +
+  labs(title = "Position matters most, body size barely at all",
+       subtitle = "Odds ratio for an IR placement, other factors held fixed (95% CI)",
+       x = "Odds ratio (log scale, 1 = no effect)", y = NULL) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "#e7e7e7"),
+        plot.title.position = "plot")
+p_or
+ggsave("figures/odds_ratios.png", p_or, width = 8, height = 5, dpi = 200, bg = "white")
+```
+
+### How well does it predict? Train on 2018-2022, test on 2023-2024
+
+Splitting by time mirrors real use: predict future seasons from past ones.
+
+```{r predict}
+train <- d[d$season <= 2022, ]
+test  <- d[d$season >= 2023, ]
+m_train <- glm(formula(m), data = train, family = binomial)
+test$pred <- predict(m_train, test, type = "response")
+roc_test <- roc(test$placed_ir, test$pred, quiet = TRUE)
+cat(sprintf("Test AUC: %.3f\n", auc(roc_test)))
+
+test$risk_group <- cut(test$pred, quantile(test$pred, 0:5 / 5), include.lowest = TRUE,
+                       labels = c("Lowest 20%", "2nd", "3rd", "4th", "Highest 20%"))
+calib <- aggregate(cbind(actual = placed_ir, predicted = pred) ~ risk_group, test, mean)
+calib
+```
+
+An AUC of `r round(auc(roc_test), 2)` means these factors only weakly predict who goes on IR (0.5 would be a coin flip). The highest-risk fifth of players went on IR at `r scales::percent(calib$actual[5], accuracy = 0.1)` vs. `r scales::percent(calib$actual[1], accuracy = 0.1)` for the lowest fifth, so the factors matter on average, but most serious injuries can't be predicted from a player's profile.
+
+## 7. Closing question: IR and staying in the league
+
+Seasons 2018-2022, so every player has two seasons of follow-up.
+
+```{r career}
+cr <- dbGetQuery(con, "SELECT * FROM career_outcome WHERE age IS NOT NULL")
+cr$age_grp <- cut(cr$age, c(0, 26, 29, 32, 50), right = FALSE,
+                  labels = c("Under 26", "26-28", "29-31", "32+"))
+cr$ir_label <- factor(ifelse(cr$placed_ir == 1, "Placed on IR", "Not placed on IR"),
+                      levels = c("Not placed on IR", "Placed on IR"))
+
+career <- NULL
+for (a in levels(cr$age_grp)) {
+  for (g in levels(cr$ir_label)) {
+    y <- cr$active_2yrs_later[cr$age_grp == a & cr$ir_label == g]
+    career <- rbind(career, data.frame(age_grp = a, ir_label = g, n = length(y), rate = mean(y)))
+  }
+}
+career$age_grp  <- factor(career$age_grp, levels = levels(cr$age_grp))
+career$ir_label <- factor(career$ir_label, levels = levels(cr$ir_label))
+career
+
+p_career <- ggplot(career, aes(age_grp, rate, fill = ir_label)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7, colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = scales::percent(rate, accuracy = 1)),
+            position = position_dodge(width = 0.75), vjust = -0.5, colour = "#191919", size = 3.8) +
+  scale_fill_manual(values = c(blue, orange), name = NULL) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 0.85), expand = expansion(mult = c(0, 0))) +
+  labs(title = "IR costs older players their careers",
+       subtitle = "Share still on an active roster two seasons later, 2018-2022",
+       x = "Age at start of season", y = NULL) +
+  theme(legend.position = "top", legend.justification = "left", plot.title.position = "plot")
+p_career
+ggsave("figures/career_by_age.png", p_career, width = 8, height = 4.5, dpi = 200, bg = "white")
+
+aggregate(active_2yrs_later ~ ir_body_region, cr[cr$placed_ir == 1, ],
+          function(x) c(still_active = round(mean(x), 3), n = length(x)))
+```
+
+## 8. Limitations
+
+- **No post-career health data.** "Out of the league" is not the same as "unhealthy." Players leave for many reasons, including performance and retirement.
+- **IR is inferred.** Rosters before 2020 don't say which reserve list a player is on, so IR is defined by a reserve move that follows an injury report.
+- **Body part, not diagnosis.** "Knee" could be a torn ACL or a bruise.
+- **Small groups.** Some body regions have fewer than 100 IR placements, so their rates are uncertain.
+- **Rule changes.** IR rules loosened in 2020 (more players allowed to return), which raised IR use. That's part of why the rate is higher in 2020-2024.
+
+```{r close, include = FALSE}
+dbDisconnect(con)
+```
